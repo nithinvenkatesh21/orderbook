@@ -1,9 +1,9 @@
 #include "orderbook/Orderbook.hpp"
 
-#include <numeric>
+#include <algorithm>
 #include <chrono>
 #include <ctime>
-#include <algorithm>
+#include <utility>
 
 namespace orderbook {
 
@@ -20,86 +20,80 @@ std::tm GetLocalTime(std::time_t timer) {
     return result;
 }
 
-} // namespace
-
-void Orderbook::PruneGoodForDayOrders() {
+std::chrono::system_clock::duration DefaultNextPruneDelay() {
     using namespace std::chrono;
     const auto end = hours(16);
 
+    const auto now = system_clock::now();
+    const auto now_c = system_clock::to_time_t(now);
+    std::tm now_parts = GetLocalTime(now_c);
+
+    if (now_parts.tm_hour >= end.count()) {
+        now_parts.tm_mday += 1;
+    }
+
+    now_parts.tm_hour = static_cast<int>(end.count());
+    now_parts.tm_min = 0;
+    now_parts.tm_sec = 0;
+
+    const auto next = system_clock::from_time_t(std::mktime(&now_parts));
+    return next - now + milliseconds(100);
+}
+
+} // namespace
+
+void Orderbook::PruneGoodForDayOrders() {
     while (true) {
-        const auto now = system_clock::now();
-        const auto now_c = system_clock::to_time_t(now);
-        std::tm now_parts = GetLocalTime(now_c);
-
-        if (now_parts.tm_hour >= end.count()) {
-            now_parts.tm_mday += 1;
-        }
-
-        now_parts.tm_hour = static_cast<int>(end.count());
-        now_parts.tm_min = 0;
-        now_parts.tm_sec = 0;
-
-        auto next = system_clock::from_time_t(std::mktime(&now_parts));
-        auto till = next - now + milliseconds(100);
+        const auto till = nextPruneDelay_ ? nextPruneDelay_() : DefaultNextPruneDelay();
 
         {
             std::unique_lock ordersLock{ordersMutex_};
 
-            if (shutdown_.load(std::memory_order_acquire) ||
-                shutdownConditionVariable_.wait_for(ordersLock, till) == std::cv_status::no_timeout) {
+            const bool shouldStop = shutdownConditionVariable_.wait_for(
+                ordersLock,
+                till,
+                [this] { return shutdown_.load(std::memory_order_acquire); }
+            );
+            if (shouldStop) {
                 return;
             }
-        }
 
-        OrderIds orderIds;
-
-        {
-            std::scoped_lock ordersLock{ordersMutex_};
-
+            OrderIds orderIds;
             for (const auto& [orderId, entry] : orders_) {
-                const auto& [order, location] = entry;
-
-                if (order->GetOrderType() != OrderType::GoodForDay) {
-                    continue;
+                if (entry.order_->GetOrderType() == OrderType::GoodForDay) {
+                    orderIds.push_back(orderId);
                 }
+            }
 
-                orderIds.push_back(order->GetOrderId());
+            for (const auto& orderId : orderIds) {
+                CancelOrderInternal(orderId);
             }
         }
-
-        CancelOrders(orderIds);
-    }
-}
-
-void Orderbook::CancelOrders(const OrderIds& orderIds) {
-    std::scoped_lock ordersLock{ordersMutex_};
-
-    for (const auto& orderId : orderIds) {
-        CancelOrderInternal(orderId);
     }
 }
 
 void Orderbook::CancelOrderInternal(OrderId orderId) {
-    if (!orders_.contains(orderId)) {
+    auto it = orders_.find(orderId);
+    if (it == orders_.end()) {
         return;
     }
 
-    const auto [order, iterator] = orders_.at(orderId);
-    orders_.erase(orderId);
+    const auto order = it->second.order_;
+    const auto iterator = it->second.location_;
+    orders_.erase(it);
 
+    const Price price = order->GetPrice();
     if (order->GetSide() == Side::Sell) {
-        auto price = order->GetPrice();
-        auto& orders = asks_.at(price);
-        orders.erase(iterator);
-        if (orders.empty()) {
-            asks_.erase(price);
+        auto levelIt = asks_.find(price);
+        levelIt->second.erase(iterator);
+        if (levelIt->second.empty()) {
+            asks_.erase(levelIt);
         }
     } else {
-        auto price = order->GetPrice();
-        auto& orders = bids_.at(price);
-        orders.erase(iterator);
-        if (orders.empty()) {
-            bids_.erase(price);
+        auto levelIt = bids_.find(price);
+        levelIt->second.erase(iterator);
+        if (levelIt->second.empty()) {
+            bids_.erase(levelIt);
         }
     }
 
@@ -111,7 +105,7 @@ void Orderbook::OnOrderCancelled(OrderPointer order) {
 }
 
 void Orderbook::OnOrderAdded(OrderPointer order) {
-    UpdateLevelData(order->GetPrice(), order->GetInitialQuantity(), LevelData::Action::Add);
+    UpdateLevelData(order->GetPrice(), order->GetRemainingQuantity(), LevelData::Action::Add);
 }
 
 void Orderbook::OnOrderMatched(Price price, Quantity quantity, bool isFullyFilled) {
@@ -121,11 +115,14 @@ void Orderbook::OnOrderMatched(Price price, Quantity quantity, bool isFullyFille
 void Orderbook::UpdateLevelData(Price price, Quantity quantity, LevelData::Action action) {
     auto& data = data_[price];
 
-    data.count_ += (action == LevelData::Action::Remove ? -1 : (action == LevelData::Action::Add ? 1 : 0));
-    if (action == LevelData::Action::Remove || action == LevelData::Action::Match) {
+    if (action == LevelData::Action::Add) {
+        ++data.count_;
+        data.quantity_ += quantity;
+    } else if (action == LevelData::Action::Remove) {
+        --data.count_;
         data.quantity_ -= quantity;
     } else {
-        data.quantity_ += quantity;
+        data.quantity_ -= quantity;
     }
 
     if (data.count_ == 0) {
@@ -138,33 +135,28 @@ bool Orderbook::CanFullyFill(Side side, Price price, Quantity quantity) const {
         return false;
     }
 
-    std::optional<Price> threshold;
-
     if (side == Side::Buy) {
-        const auto [askPrice, _] = *asks_.begin();
-        threshold = askPrice;
+        for (const auto& [levelPrice, _] : asks_) {
+            if (levelPrice > price) {
+                break;
+            }
+            const Quantity levelQty = data_.at(levelPrice).quantity_;
+            if (quantity <= levelQty) {
+                return true;
+            }
+            quantity -= levelQty;
+        }
     } else {
-        const auto [bidPrice, _] = *bids_.begin();
-        threshold = bidPrice;
-    }
-
-    for (const auto& [levelPrice, levelData] : data_) {
-        if (threshold.has_value() &&
-            ((side == Side::Buy && threshold.value() > levelPrice) ||
-             (side == Side::Sell && threshold.value() < levelPrice))) {
-            continue;
+        for (const auto& [levelPrice, _] : bids_) {
+            if (levelPrice < price) {
+                break;
+            }
+            const Quantity levelQty = data_.at(levelPrice).quantity_;
+            if (quantity <= levelQty) {
+                return true;
+            }
+            quantity -= levelQty;
         }
-
-        if ((side == Side::Buy && levelPrice > price) ||
-            (side == Side::Sell && levelPrice < price)) {
-            continue;
-        }
-
-        if (quantity <= levelData.quantity_) {
-            return true;
-        }
-
-        quantity -= levelData.quantity_;
     }
 
     return false;
@@ -187,20 +179,32 @@ bool Orderbook::CanMatch(Side side, Price price) const {
 }
 
 Trades Orderbook::MatchOrders() {
+    if (bids_.empty() || asks_.empty()) {
+        return {};
+    }
+
+    if (bids_.begin()->first < asks_.begin()->first) {
+        return {};
+    }
+
     Trades trades;
-    trades.reserve(orders_.size());
 
     while (true) {
         if (bids_.empty() || asks_.empty()) {
             break;
         }
 
-        auto& [bidPrice, bids] = *bids_.begin();
-        auto& [askPrice, asks] = *asks_.begin();
+        auto bidLevelIt = bids_.begin();
+        auto askLevelIt = asks_.begin();
+        const Price bidPrice = bidLevelIt->first;
+        const Price askPrice = askLevelIt->first;
 
         if (bidPrice < askPrice) {
             break;
         }
+
+        auto& bids = bidLevelIt->second;
+        auto& asks = askLevelIt->second;
 
         while (!bids.empty() && !asks.empty()) {
             auto bid = bids.front();
@@ -231,13 +235,11 @@ Trades Orderbook::MatchOrders() {
         }
 
         if (bids.empty()) {
-            bids_.erase(bidPrice);
-            data_.erase(bidPrice);
+            bids_.erase(bidLevelIt);
         }
 
         if (asks.empty()) {
-            asks_.erase(askPrice);
-            data_.erase(askPrice);
+            asks_.erase(askLevelIt);
         }
     }
 
@@ -245,7 +247,7 @@ Trades Orderbook::MatchOrders() {
         auto& [_, bids] = *bids_.begin();
         auto& order = bids.front();
         if (order->GetOrderType() == OrderType::FillAndKill) {
-            CancelOrder(order->GetOrderId());
+            CancelOrderInternal(order->GetOrderId());
         }
     }
 
@@ -253,7 +255,7 @@ Trades Orderbook::MatchOrders() {
         auto& [_, asks] = *asks_.begin();
         auto& order = asks.front();
         if (order->GetOrderType() == OrderType::FillAndKill) {
-            CancelOrder(order->GetOrderId());
+            CancelOrderInternal(order->GetOrderId());
         }
     }
 
@@ -261,10 +263,17 @@ Trades Orderbook::MatchOrders() {
 }
 
 Orderbook::Orderbook()
-    : ordersPruneThread_{[this] { PruneGoodForDayOrders(); }} { }
+    : Orderbook(DefaultNextPruneDelay) { }
+
+Orderbook::Orderbook(std::function<std::chrono::system_clock::duration()> nextPruneDelay)
+    : nextPruneDelay_{std::move(nextPruneDelay)}
+    , ordersPruneThread_{[this] { PruneGoodForDayOrders(); }} { }
 
 Orderbook::~Orderbook() {
-    shutdown_.store(true, std::memory_order_release);
+    {
+        std::scoped_lock ordersLock{ordersMutex_};
+        shutdown_.store(true, std::memory_order_release);
+    }
     shutdownConditionVariable_.notify_one();
     if (ordersPruneThread_.joinable()) {
         ordersPruneThread_.join();
@@ -273,6 +282,13 @@ Orderbook::~Orderbook() {
 
 Trades Orderbook::AddOrder(OrderPointer order) {
     std::scoped_lock ordersLock{ordersMutex_};
+    return AddOrderInternal(std::move(order));
+}
+
+Trades Orderbook::AddOrderInternal(OrderPointer order) {
+    if (!order || order->GetRemainingQuantity() == 0) {
+        return {};
+    }
 
     if (orders_.contains(order->GetOrderId())) {
         return {};
@@ -288,13 +304,15 @@ Trades Orderbook::AddOrder(OrderPointer order) {
         } else {
             return {};
         }
+    } else if (order->GetPrice() == Constants::InvalidPrice) {
+        return {};
     }
 
     if (order->GetOrderType() == OrderType::FillAndKill && !CanMatch(order->GetSide(), order->GetPrice())) {
         return {};
     }
 
-    if (order->GetOrderType() == OrderType::FillOrKill && !CanFullyFill(order->GetSide(), order->GetPrice(), order->GetInitialQuantity())) {
+    if (order->GetOrderType() == OrderType::FillOrKill && !CanFullyFill(order->GetSide(), order->GetPrice(), order->GetRemainingQuantity())) {
         return {};
     }
 
@@ -323,21 +341,20 @@ void Orderbook::CancelOrder(OrderId orderId) {
 }
 
 Trades Orderbook::ModifyOrder(OrderModify order) {
-    OrderType orderType;
-
-    {
-        std::scoped_lock ordersLock{ordersMutex_};
-
-        if (!orders_.contains(order.GetOrderId())) {
-            return {};
-        }
-
-        const auto& [existingOrder, _] = orders_.at(order.GetOrderId());
-        orderType = existingOrder->GetOrderType();
+    if (order.GetQuantity() == 0 || order.GetPrice() == Constants::InvalidPrice) {
+        return {};
     }
 
-    CancelOrder(order.GetOrderId());
-    return AddOrder(order.ToOrderPointer(orderType));
+    std::scoped_lock ordersLock{ordersMutex_};
+
+    auto it = orders_.find(order.GetOrderId());
+    if (it == orders_.end()) {
+        return {};
+    }
+
+    const OrderType orderType = it->second.order_->GetOrderType();
+    CancelOrderInternal(order.GetOrderId());
+    return AddOrderInternal(order.ToOrderPointer(orderType));
 }
 
 std::size_t Orderbook::Size() const {
@@ -352,22 +369,14 @@ OrderbookLevelInfos Orderbook::GetOrderInfos() const {
     bidInfos.reserve(bids_.size());
     askInfos.reserve(asks_.size());
 
-    auto CreateLevelInfos = [](Price price, const OrderPointers& orders) {
-        return LevelInfo{
-            price,
-            std::accumulate(orders.begin(), orders.end(), static_cast<Quantity>(0),
-                [](Quantity runningSum, const OrderPointer& order) {
-                    return runningSum + order->GetRemainingQuantity();
-                })
-        };
-    };
-
-    for (const auto& [price, orders] : bids_) {
-        bidInfos.push_back(CreateLevelInfos(price, orders));
+    // Book is always uncrossed when ordersMutex_ is held, so data_[price]
+    // holds the exact aggregate remaining volume for that side's price level.
+    for (const auto& [price, _] : bids_) {
+        bidInfos.push_back(LevelInfo{price, data_.at(price).quantity_});
     }
 
-    for (const auto& [price, orders] : asks_) {
-        askInfos.push_back(CreateLevelInfos(price, orders));
+    for (const auto& [price, _] : asks_) {
+        askInfos.push_back(LevelInfo{price, data_.at(price).quantity_});
     }
 
     return OrderbookLevelInfos{bidInfos, askInfos};

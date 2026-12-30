@@ -8,7 +8,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Build & Test (${{ matrix.os }})
+    name: Build & Test Release (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
@@ -26,3 +26,27 @@ jobs:
 
       - name: Run Test Suite
         run: ctest --test-dir build --output-on-failure
+
+  sanitizers:
+    name: Sanitizers (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - name: ThreadSanitizer
+            flags: -fsanitize=thread -fno-omit-frame-pointer
+          - name: ASan+UBSan
+            flags: -fsanitize=address,undefined -fno-omit-frame-pointer
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -B build -S . -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+
+      - name: Build Project
+        run: cmake --build build
+
+      - name: Run Unit & Concurrency Tests
+        run: ctest --test-dir build --output-on-failure -E BenchmarkTest

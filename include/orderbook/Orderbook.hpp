@@ -1,12 +1,13 @@
 #pragma once
 
-#include <map>
-#include <unordered_map>
-#include <thread>
-#include <condition_variable>
-#include <mutex>
 #include <atomic>
-#include <optional>
+#include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 
 #include "Usings.hpp"
 #include "Order.hpp"
@@ -40,13 +41,14 @@ private:
     std::unordered_map<OrderId, OrderEntry> orders_;
 
     mutable std::mutex ordersMutex_;
-    std::thread ordersPruneThread_;
+    std::function<std::chrono::system_clock::duration()> nextPruneDelay_;
     std::condition_variable shutdownConditionVariable_;
     std::atomic<bool> shutdown_{false};
+    std::thread ordersPruneThread_;
 
     void PruneGoodForDayOrders();
 
-    void CancelOrders(const OrderIds& orderIds);
+    Trades AddOrderInternal(OrderPointer order);
     void CancelOrderInternal(OrderId orderId);
 
     void OnOrderCancelled(OrderPointer order);
@@ -60,6 +62,7 @@ private:
 
 public:
     Orderbook();
+    explicit Orderbook(std::function<std::chrono::system_clock::duration()> nextPruneDelay);
     Orderbook(const Orderbook&) = delete;
     Orderbook& operator=(const Orderbook&) = delete;
     Orderbook(Orderbook&&) = delete;
